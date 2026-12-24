@@ -1,0 +1,126 @@
+name: Deploy personal QBridge
+on:
+  workflow_dispatch:
+    inputs:
+      workers_subdomain:
+        description: "신규 개인 workers.dev 이름 (기존 이름이 있다면 그대로 사용)"
+        type: string
+        required: false
+        default: qmercury-qbridge
+permissions:
+  contents: read
+concurrency:
+  group: personal-qbridge-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.repository == 'qmercury/qmercury' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Verify QBridge locally
+        run: |
+          node --check qbridge-app.js
+          node --check qbridge-worker.mjs
+          node --test qbridge.test.mjs
+      - name: Prepare dedicated Cloudflare database and worker configuration
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          QBRIDGE_ADMIN_TOKEN: ${{ secrets.QBRIDGE_ADMIN_TOKEN }}
+          REQUESTED_SUBDOMAIN: ${{ inputs.workers_subdomain }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const account=process.env.CLOUDFLARE_ACCOUNT_ID;
+          const token=process.env.CLOUDFLARE_API_TOKEN;
+          const admin=process.env.QBRIDGE_ADMIN_TOKEN;
+          if(!/^[a-f0-9]{32}$/i.test(account||''))throw Error('Set CLOUDFLARE_ACCOUNT_ID to the personal account ID.');
+          if(!token)throw Error('Set CLOUDFLARE_API_TOKEN in GitHub repository secrets.');
+          if(!/^[A-Za-z0-9_-]{32,128}$/.test(admin||''))throw Error('Set QBRIDGE_ADMIN_TOKEN: 32-128 random letters, digits, underscore, or hyphen.');
+          const apiRoot='https://api.cloudflare.com/client/v4/accounts/'+account;
+          async function api(path,method='GET',data){
+            const response=await fetch(apiRoot+path,{method,headers:{Authorization:'Bearer '+token,...(data?{'Content-Type':'application/json'}:{})},...(data?{body:JSON.stringify(data)}:{}),signal:AbortSignal.timeout(30000)});
+            const result=await response.json();
+            if(!response.ok||!result.success){
+              const e=Error('Cloudflare request failed: '+method+' '+path.split('?')[0]+' (HTTP '+response.status+', code '+(result.errors?.[0]?.code||'unknown')+').');
+              e.status=response.status;e.code=result.errors?.[0]?.code;throw e;
+            }
+            return result;
+          }
+          // Only register a workers.dev name when this personal account has none.
+          let sub;
+          try{sub=(await api('/workers/subdomain')).result?.subdomain;}catch(e){if(e.status!==404)throw e;}
+          if(!sub){
+            const chosen=process.env.REQUESTED_SUBDOMAIN||'qmercury-qbridge';
+            if(!/^[a-z0-9][a-z0-9-]{1,60}[a-z0-9]$/.test(chosen))throw Error('Invalid workers.dev subdomain.');
+            sub=(await api('/workers/subdomain','PUT',{subdomain:chosen})).result?.subdomain;
+          }
+          if(!/^[a-z0-9-]+$/.test(sub||''))throw Error('Personal workers.dev subdomain could not be verified.');
+          let db;
+          for(let page=1;page<=100;page++){
+            const list=await api('/d1/database?per_page=50&page='+page);
+            db=list.result?.find(item=>item.name==='qbridge-personal');
+            if(db||!list.result?.length||list.result.length<50)break;
+            if(page===100)throw Error('D1 database search could not be completed.');
+          }
+          if(!db)db=(await api('/d1/database','POST',{name:'qbridge-personal'})).result;
+          if(!/^[a-f0-9-]{36}$/i.test(db?.uuid||''))throw Error('D1 UUID not verified.');
+          const config=fs.readFileSync('qbridge-wrangler.toml','utf8').replace('REPLACE_WITH_PERSONAL_D1_ID',db.uuid);
+          if(config.includes('REPLACE_WITH_PERSONAL_D1_ID'))throw Error('D1 binding not resolved.');
+          fs.writeFileSync('.qbridge-deploy.toml',config,{mode:0o600});
+          fs.appendFileSync(process.env.GITHUB_ENV,'QBRIDGE_ORIGIN=https://qbridge.'+sub+'.workers.dev\n');
+          console.log('Personal QBridge database and workers.dev subdomain are ready.');
+          NODE
+      - name: Initialize D1 and deploy Worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          QBRIDGE_ADMIN_TOKEN: ${{ secrets.QBRIDGE_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          npx --yes wrangler@4 d1 execute qbridge-personal --remote --file=qbridge-schema.sql --config=.qbridge-deploy.toml
+          npx --yes wrangler@4 deploy --config=.qbridge-deploy.toml
+          printf '%s' "$QBRIDGE_ADMIN_TOKEN" | npx --yes wrangler@4 secret put ADMIN_TOKEN --config=.qbridge-deploy.toml
+      - name: Check live API and revoke test session
+        env:
+          QBRIDGE_ADMIN_TOKEN: ${{ secrets.QBRIDGE_ADMIN_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const root=process.env.QBRIDGE_ORIGIN,admin=process.env.QBRIDGE_ADMIN_TOKEN;
+          if(!/^https:\/\/qbridge\.[a-z0-9-]+\.workers\.dev$/.test(root||''))throw Error('Unexpected personal Worker origin.');
+          const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+          async function req(path,data,token){
+            const r=await fetch(root+path,{...(data!==undefined?{method:'POST',body:JSON.stringify(data)}:{}),headers:{...(data!==undefined?{'Content-Type':'application/json'}:{}),...(token?{Authorization:'Bearer '+token}:{})},signal:AbortSignal.timeout(15000)});
+            return {status:r.status,data:await r.json()};
+          }
+          let health;
+          for(let i=0;i<12;i++){try{health=await req('/health');if(health.status===200&&health.data.ready)break;}catch{}await delay(5000);}
+          if(!health?.data?.ready)throw Error('Worker readiness not verified.');
+          const s=await req('/api/owner/start',{minutes:10},admin);
+          if(s.status!==200||!s.data.id)throw Error('Owner session creation failed.');
+          try{
+            const j=await req('/api/join',{code:s.data.code});
+            if(j.status!==200||!j.data.token)throw Error('Guest connection failed.');
+            const t=j.data.token;
+            const sent=await req('/api/owner/post',{id:s.data.id,kind:'code',body:'echo QBridge verification'},admin);
+            if(sent.status!==200)throw Error('Owner publish failed.');
+            const got=await req('/api/messages',{},t);
+            if(got.data.messages?.[0]?.body!=='echo QBridge verification')throw Error('Guest read failed.');
+            const answer=await req('/api/post',{kind:'text',body:'QBridge test reply'},t);
+            if(answer.status!==200)throw Error('Guest reply failed.');
+            const inbox=await req('/api/owner/messages',{id:s.data.id},admin);
+            if(!inbox.data.messages?.some(m=>m.body==='QBridge test reply'))throw Error('Owner read failed.');
+            const close=await req('/api/owner/close',{id:s.data.id},admin);
+            if(close.status!==200||(await req('/api/messages',{},t)).status!==410)throw Error('Session revocation failed.');
+            console.log('Live bidirectional messaging and revocation passed.');
+          }finally{
+            await req('/api/owner/close',{id:s.data.id},admin);
+          }
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## QBridge live deployment\n\nWorker: '+root+'\n\nMCP: '+root+'/mcp\n\nLive message round trip and access revocation passed. Update qbridge-config.js with the Worker origin.\n');
+          NODE
