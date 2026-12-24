@@ -1,6 +1,6 @@
 name = "qbridge"
 main = "qbridge-worker.mjs"
-compatibility_date = "2026-12-25"
+compatibility_date = "2026-12-23"
 workers_dev = true
 
 [vars]
