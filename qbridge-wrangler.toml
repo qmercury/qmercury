@@ -1,0 +1,17 @@
+name = "qbridge"
+main = "qbridge-worker.mjs"
+compatibility_date = "2026-12-25"
+workers_dev = true
+
+[vars]
+FRONTEND_ORIGIN = "https://qmercury.github.io"
+OAUTH_CLIENT_ID = "qbridge-chatgpt"
+OAUTH_REDIRECT_URI = "https://chatgpt.com/connector_platform_oauth_redirect"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "qbridge-personal"
+database_id = "REPLACE_WITH_PERSONAL_D1_ID"
+
+[triggers]
+crons = ["*/5 * * * *"]
